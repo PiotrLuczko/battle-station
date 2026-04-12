@@ -154,8 +154,3 @@ docker run -it --rm irc-antiflood-bot \
 ## License
 
 MIT — see [LICENSE](LICENSE).
-
-## Acknowledgements
-
-- irssi 1.4.5 flood protection
-- The original `antiflood.tcl` Eggdrop script
