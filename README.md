@@ -1,199 +1,161 @@
 # IRC Anti-Flood Bot
 
-A Python IRC bot with comprehensive flood protection, inspired by irssi's flood protection mechanisms and the original antiflood.tcl script.
+A Python IRC anti-flood module, ported from `antiflood.tcl` and inspired by irssi 1.4.5's flood protection.
 
 ## Features
 
-- **Message Flood Detection**: Sliding window tracking per nick/channel
-- **CTCP Flood Protection**: Rate limiting and payload size checking
-- **Join/Part Flood Detection**: Per-channel tracking
-- **Nick-Change Flood Detection**: Prevent rapid nick changes
-- **Repeat Flood Detection**: Detect identical messages
-- **Auto-Ignore with Timed Expiry**: Temporary ignore for flooders
-- **Outbound Message Rate Limiting**: Command queue with burst support
-- **Channel-Wide Flood Protection**: Set +m mode when many users flood
-- **Configurable Actions**: ignore, kick, ban, or kickban
-- **Automatic Reconnection**: Robust handling of connection issues
-- **Thread-Safe**: Safe for multi-threaded applications
+- **Message flood detection** — sliding window per (nick, channel)
+- **Repeat flood detection** — identical messages over a longer window
+- **CTCP flood protection** — rate limit plus payload size cap
+- **Join/part flood detection** — per (nick, channel)
+- **Nick-change flood detection**
+- **Channel-wide flood protection** — temporary `+m` when many users flood at once
+- **Auto-ignore with timed expiry**
+- **Outbound rate limiting** — burst + queued drain, mirrors irssi's command queue
+- **Configurable enforcement** — `ignore`, `kick`, `ban`, or `kickban`
+- **Injectable clock and timer** — deterministic, fast tests
+- **Thread-safe** — lock never held across adapter callbacks
 
 ## Installation
 
 ```bash
-# Clone the repository
-git clone https://github.com/yourusername/irc-antiflood-bot.git
+git clone <repo-url>
 cd irc-antiflood-bot
-
-# Install dependencies (none required for basic usage)
-python3 -m pip install -r requirements.txt  # If you create a requirements.txt
+# No runtime dependencies. Python 3.8+ required.
+python3 -m pip install -r requirements.txt
 ```
 
 ## Usage
 
-### As a Standalone IRC Bot
+### As a standalone IRC bot
 
 ```bash
 python3 antiflood.py <server> <port> <nickname> <channel1> [<channel2> ...]
 
 # Example:
-python3 antiflood.py irc.libera.chat 6697 MyBot #mychannel #anotherchannel
+python3 antiflood.py irc.libera.chat 6667 MyBot '#mychannel'
 ```
 
-### As a Module in Your IRC Client
+### As a module in your IRC client
+
+The module talks to your IRC layer through an `IRCAdapter` protocol. Provide an object with three methods:
 
 ```python
-from antiflood import AntiFlood
+from typing import Optional
+from antiflood import AntiFlood, Config
 
-# Create antiflood instance
-antiflood = AntiFlood()
+class MyAdapter:
+    def send(self, command: str) -> None:
+        """Send a raw IRC line (no trailing \r\n needed in the string)."""
+        ...
 
-# Configure (optional)
-antiflood.msg_max_count = 5  # Allow 5 messages instead of 4
-antiflood.action = "kickban"  # Default action
+    def is_op(self, chan: str) -> bool:
+        """Return True if the bot currently has ops on `chan`."""
+        ...
 
-# Handle IRC events
-def on_privmsg(nick, uhost, hand, target, text):
-    if target.startswith('#'):
-        # Channel message
-        antiflood.on_pubmsg(nick, uhost, hand, target, text, send_command, is_op)
-        antiflood.on_pubmsg_chanflood(nick, uhost, hand, target, text, send_command, is_op)
-    else:
-        # Private message
-        antiflood.on_privmsg(nick, uhost, hand, text, send_command)
+    def is_exempt(self, hand: str, chan: Optional[str] = None) -> bool:
+        """Return True if a user should be skipped entirely."""
+        return False
 
-def on_join(nick, uhost, hand, channel):
-    antiflood.on_join(nick, uhost, hand, channel, send_command, is_op)
 
-def on_part(nick, uhost, hand, channel, text):
-    antiflood.on_part(nick, uhost, hand, channel, text, send_command, is_op)
+adapter = MyAdapter()
+af = AntiFlood(adapter, config=Config(msg_max_count=5, action="kickban"))
 
-def on_nick(nick, uhost, hand, channel, newnick):
-    antiflood.on_nick(nick, uhost, hand, channel, newnick, send_command, is_op)
+# Wire up your IRC event loop:
+af.on_pubmsg(nick, uhost, hand, chan, text)
+af.on_pubmsg_chanflood(nick, uhost, hand, chan, text)
+af.on_privmsg(nick, uhost, hand, text)
+af.on_ctcp(nick, uhost, hand, dest, keyword, text)
+af.on_join(nick, uhost, hand, chan)
+af.on_part(nick, uhost, hand, chan, reason)
+af.on_nick(nick, uhost, hand, chan, newnick)
 
-def on_ctcp(nick, uhost, hand, dest, keyword, text):
-    antiflood.on_ctcp(nick, uhost, hand, dest, keyword, text)
+# Send rate-limited outbound messages through the command queue:
+af.say("#channel", "hello")
+af.notice("nick", "heads up")
 
-# Send rate-limited messages
-antiflood.say("#channel", "Hello world!", send_command)
-antiflood.notice("username", "Important notice", send_command)
-
-# Get current status
-status = antiflood.get_status()
-print("Current flood protection status:", status)
-
-# Reset all flood tracking data
-antiflood.reset()
+# Introspection / management:
+af.get_status()
+af.reset()
+af.stop()  # stop the cleanup thread before process exit
 ```
 
 ## Configuration
 
-The bot can be configured by setting attributes on the `AntiFlood` instance:
+Configuration is a `Config` dataclass. Pass one at construction time:
 
-### Message Flood Settings
-- `msg_max_count`: Max messages allowed in window (default: 4)
-- `msg_time_window`: Sliding window in seconds (default: 8)
-
-### CTCP Flood Settings
-- `ctcp_max_count`: Max CTCP requests in window (default: 3)
-- `ctcp_time_window`: Sliding window in seconds (default: 10)
-- `ctcp_max_payload`: Drop CTCP with payload > N bytes (default: 100)
-
-### Join/Part Flood Settings
-- `jp_max_count`: Max join/parts in window (default: 5)
-- `jp_time_window`: Sliding window in seconds (default: 15)
-
-### Nick-Change Flood Settings
-- `nick_max_count`: Max nick changes in window (default: 3)
-- `nick_time_window`: Sliding window in seconds (default: 10)
-
-### Repeat Flood Settings
-- `repeat_max_count`: Max identical messages in window (default: 3)
-- `repeat_time_window`: Sliding window in seconds (default: 30)
-
-### Action Settings
-- `action`: Action to take ("ignore", "kick", "ban", "kickban") (default: "kickban")
-- `ignore_duration`: Seconds to keep ignore active (default: 300)
-- `ban_time`: Seconds before ban is removed (default: 300)
-
-### Rate Limiting Settings
-- `out_queue_speed`: MS between outbound messages (default: 2200)
-- `out_burst_max`: Burst size before throttling (default: 5)
-
-### Runtime Configuration Methods
 ```python
-# Set configuration parameter
-antiflood.set_config("msg_max_count", 6)
+from antiflood import AntiFlood, Config
 
-# Get configuration parameter
-value = antiflood.get_config("msg_max_count")
-
-# Get full status
-status = antiflood.get_status()
-
-# Reset all tracking data
-antiflood.reset()
+af = AntiFlood(adapter, config=Config(
+    msg_max_count=6,
+    msg_time_window=10,
+    action="ban",
+    ban_time=600,
+))
 ```
 
-## Running Tests
+All fields (with defaults):
+
+| Field | Default | Meaning |
+|---|---|---|
+| `msg_max_count` | 4 | max messages per window |
+| `msg_time_window` | 8 | sliding window, seconds |
+| `ctcp_max_count` | 3 | max CTCP requests per window |
+| `ctcp_time_window` | 10 | sliding window, seconds |
+| `ctcp_max_payload` | 100 | drop CTCP larger than N bytes |
+| `jp_max_count` | 5 | max join+part events per window |
+| `jp_time_window` | 15 | sliding window, seconds |
+| `nick_max_count` | 3 | max nick changes per window |
+| `nick_time_window` | 10 | sliding window, seconds |
+| `repeat_max_count` | 3 | max identical messages per window |
+| `repeat_time_window` | 30 | sliding window, seconds |
+| `action` | `"kickban"` | `ignore` / `kick` / `ban` / `kickban` |
+| `ignore_duration` | 300 | seconds to keep auto-ignore active |
+| `ban_time` | 300 | seconds until a ban is auto-removed |
+| `out_queue_speed_ms` | 2200 | min ms between outbound messages once throttled |
+| `out_burst_max` | 5 | messages sent back-to-back before throttling kicks in |
+| `cleanup_interval_s` | 5 | cleanup thread interval |
+| `chan_flood_max` | 10 | messages from anyone before channel-wide `+m` |
+| `chan_flood_window` | 5 | channel-flood window, seconds |
+| `chan_moderated_time` | 30 | seconds to keep `+m` set |
+
+## Testing
+
+The module accepts an injectable `clock` and `timer`, so the test suite runs without real sleeps:
 
 ```bash
-# Run unit tests
-python3 test_antiflood.py
-
-# Or with verbose output
-python3 -m unittest test_antiflood.py -v
+python3 -m unittest test_antiflood -v
 ```
 
-## Docker Usage
+37 tests, runs in well under a second.
+
+## Docker
 
 ```bash
-# Build Docker image
 docker build -t irc-antiflood-bot .
-
-# Run the bot
-docker run -it --rm irc-antiflood-bot python3 antiflood.py irc.server.com 6667 MyBot #channel
+docker run -it --rm irc-antiflood-bot \
+    python3 antiflood.py irc.server.com 6667 MyBot '#channel'
 ```
 
 ## Development
 
-### Requirements
-- Python 3.6+
-- No external dependencies for core functionality
-- `unittest` (included in standard library) for testing
+- Python 3.8+ (uses `typing.Protocol` and `dataclasses`)
+- No runtime dependencies — standard library only
+- `unittest` for tests
 
-### Test Coverage
-The test suite covers:
-- All flood detection mechanisms
-- Rate limiting functionality
-- Action handling (kick, ban, ignore, kickban)
-- Configuration management
-- Thread safety
-- Sliding window algorithms
+### Design notes
 
-### Adding New Features
-1. Add new flood detection methods to the `AntiFlood` class
-2. Add corresponding unit tests
-3. Update documentation
+- `IRCAdapter` protocol is the only contact surface with the IRC layer — inject any client that implements `send` / `is_op` / `is_exempt`.
+- All flood state is guarded by a single `RLock`. The lock is **never** held while calling back into the adapter, which avoids deadlocks and lets the adapter re-enter safely.
+- Time handling uses `time.monotonic` by default so wall-clock jumps do not skew sliding windows. Override via the `clock=` parameter.
+- Scheduled actions (unban, unset `+m`, queue drain) go through an injectable `timer=` callable — by default `threading.Timer`, in tests a `FakeTimer` capturing callbacks.
 
 ## License
 
-MIT License - See [LICENSE](LICENSE) file for details.
-
-## Contributing
-
-Contributions are welcome! Please open an issue or submit a pull request.
-
-### Contribution Guidelines
-1. Write tests for new features
-2. Follow existing code style
-3. Update documentation
-4. Keep changes focused and minimal
-
-## Support
-
-For issues, questions, or suggestions, please open a GitHub issue.
+MIT — see [LICENSE](LICENSE).
 
 ## Acknowledgements
 
-- Inspired by irssi 1.4.5 flood protection
-- Based on the original antiflood.tcl Eggdrop script
-- Thanks to all contributors and testers
+- irssi 1.4.5 flood protection
+- The original `antiflood.tcl` Eggdrop script

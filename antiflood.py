@@ -1,620 +1,489 @@
 #!/usr/bin/env python3
-"""
-antiflood.py - Python IRC Anti-Flood Bot Module
-Based on flood protection mechanisms from irssi 1.4.5 and antiflood.tcl
+"""antiflood.py - IRC anti-flood module (Python port of antiflood.tcl)."""
 
-Implements:
-  1. Message flood detection (sliding window, per-nick tracking)
-  2. CTCP flood protection
-  3. Join/part flood detection
-  4. Nick-change flood detection
-  5. Repeat flood detection
-  6. Auto-ignore with timed expiry
-  7. Outbound message rate limiting (command queue)
-"""
+from __future__ import annotations
 
-import time
+import logging
 import threading
-from collections import defaultdict, deque
-from typing import Dict, List, Tuple, Optional, Callable
+import time
+from collections import deque
+from dataclasses import dataclass
+from typing import Callable, Deque, Dict, List, Optional, Protocol, Tuple
+
+log = logging.getLogger("antiflood")
+
+
+class IRCAdapter(Protocol):
+    def send(self, command: str) -> None: ...
+    def is_op(self, chan: str) -> bool: ...
+    def is_exempt(self, hand: str, chan: Optional[str] = None) -> bool: ...
+
+
+@dataclass
+class Config:
+    # Per-nick message flood (mirrors irssi flood_timecheck / flood_max_msgs)
+    msg_max_count: int = 4          # max messages allowed in window
+    msg_time_window: int = 8        # sliding window, seconds
+
+    # CTCP flood
+    ctcp_max_count: int = 3         # max CTCP requests in window
+    ctcp_time_window: int = 10      # sliding window, seconds
+    ctcp_max_payload: int = 100     # drop CTCP whose payload exceeds N bytes (irssi PING kludge)
+
+    # Join/part flood, per (nick, channel)
+    jp_max_count: int = 5           # max join+part events in window
+    jp_time_window: int = 15        # sliding window, seconds
+
+    # Nick-change flood
+    nick_max_count: int = 3         # max nick changes in window
+    nick_time_window: int = 10      # sliding window, seconds
+
+    # Repeat flood (same message repeated)
+    repeat_max_count: int = 3       # max identical messages in window
+    repeat_time_window: int = 30    # sliding window, seconds
+
+    # Auto-ignore / enforcement
+    ignore_duration: int = 300      # seconds to keep an auto-ignore active
+    action: str = "kickban"         # one of: "ignore", "kick", "ban", "kickban"
+    ban_time: int = 300             # seconds until a ban is automatically removed
+
+    # Outbound rate limiting (mirrors irssi cmd_queue_speed)
+    out_queue_speed_ms: int = 2200  # minimum ms between outbound messages once throttled
+    out_burst_max: int = 5          # messages sent back-to-back before throttling kicks in
+
+    # Housekeeping
+    cleanup_interval_s: int = 5     # how often the cleanup thread prunes stale state
+
+    # Channel-wide flood (sets +m temporarily when many users flood at once)
+    chan_flood_max: int = 10        # messages from anyone within chan_flood_window before +m
+    chan_flood_window: int = 5      # sliding window, seconds
+    chan_moderated_time: int = 30   # seconds to keep +m set before removing
+
+
+TimerFn = Callable[[float, Callable[[], None]], object]
+
+
+def _default_timer(delay: float, fn: Callable[[], None]) -> threading.Timer:
+    t = threading.Timer(delay, fn)
+    t.daemon = True
+    t.start()
+    return t
+
+
+def make_mask(uhost: str) -> str:
+    """Build a *!*@host mask from user@host (or *!uhost if no @)."""
+    parts = uhost.split("@", 1)
+    if len(parts) == 2:
+        return f"*!*@{parts[1]}"
+    return f"*!{uhost}"
+
+
+def parse_irc_line(line: str) -> Tuple[str, str, str, List[str]]:
+    """Parse an IRC line into (nick, uhost, command, params).
+
+    Handles the trailing `:` parameter per RFC 2812.
+    """
+    nick = uhost = ""
+    if line.startswith(":"):
+        prefix, _, line = line[1:].partition(" ")
+        if "!" in prefix:
+            nick, uhost = prefix.split("!", 1)
+        else:
+            nick = prefix
+    if " :" in line:
+        head, trailing = line.split(" :", 1)
+        tokens = head.split()
+        params = tokens[1:] + [trailing]
+    else:
+        tokens = line.split()
+        params = tokens[1:]
+    command = tokens[0] if tokens else ""
+    return nick, uhost, command, params
 
 
 class AntiFlood:
-    """IRC Anti-Flood Protection Module"""
-    
-    def __init__(self):
-        # Configuration - Message flood (mirrors irssi flood_timecheck / flood_max_msgs)
-        self.msg_max_count = 4        # max messages allowed in window
-        self.msg_time_window = 8      # sliding window in seconds
-        
-        # CTCP flood
-        self.ctcp_max_count = 3       # max CTCP requests in window
-        self.ctcp_time_window = 10     # sliding window in seconds
-        self.ctcp_max_payload = 100   # drop CTCP with payload > N bytes (irssi kludge)
-        
-        # Join/part flood (per-channel)
-        self.jp_max_count = 5         # max join/parts in window
-        self.jp_time_window = 15      # sliding window in seconds
-        
-        # Nick-change flood
-        self.nick_max_count = 3       # max nick changes in window
-        self.nick_time_window = 10    # sliding window in seconds
-        
-        # Repeat flood (same message repeated)
-        self.repeat_max_count = 3     # max identical messages in window
-        self.repeat_time_window = 30  # sliding window in seconds
-        
-        # Auto-ignore / ban
-        self.ignore_duration = 300    # seconds to keep ignore active (5 min, like irssi)
-        self.action = "kickban"       # action: ignore, kick, ban, kickban
-        self.ban_time = 300            # seconds before ban is removed
-        
-        # Outbound rate limiting (mirrors irssi cmd_queue_speed)
-        self.out_queue_speed = 2200    # ms between outbound messages
-        self.out_burst_max = 5         # burst size before throttling
-        
-        # Cleanup
-        self.cleanup_interval = 5000   # ms between stale-entry cleanup (irssi: 5000)
-        
-        # Exempt
-        self.exempt_flags = "o|o"      # user flags exempt from flood checks
-        
-        # Internal state
-        self.flood_data = defaultdict(list)  # per-nick tracking
-        self.ignore_list = {}               # active auto-ignores
-        self.out_queue = deque()             # outbound message queue
-        self.out_count = 0                   # messages sent in current burst
-        self.out_last_send = 0               # timestamp of last outbound send
-        
-        # Lock for thread safety
-        self.lock = threading.Lock()
-        
-        # Start cleanup timer
-        self.cleanup_thread = threading.Thread(target=self._cleanup_loop, daemon=True)
-        self.cleanup_thread.start()
-    
-    def _prune_timestamps(self, timestamps: List[float], window: int) -> List[float]:
-        """Prune timestamps older than window seconds"""
-        cutoff = time.time() - window
-        return [ts for ts in timestamps if ts > cutoff]
-    
-    def _make_mask(self, nick: str, uhost: str) -> str:
-        """Build a hostmask from nick!user@host"""
-        # *!user@host style mask
-        parts = uhost.split('@', 1)
-        if len(parts) == 2:
-            return f"*!*@{parts[1]}"
-        return f"*!{uhost}"
-    
-    def _check_flood(self, key: str, category: str, max_count: int, time_window: int) -> bool:
-        """Check flood for a given category, return True if flood detected"""
-        with self.lock:
-            idx = f"{category},{key}"
-            now = time.time()
-            
-            # Initialize if not exists
-            if idx not in self.flood_data:
-                self.flood_data[idx] = []
-            
-            # Prune old timestamps
-            self.flood_data[idx] = self._prune_timestamps(self.flood_data[idx], time_window)
-            
-            # Append current timestamp
-            self.flood_data[idx].append(now)
-            
-            # Check threshold
-            return len(self.flood_data[idx]) > max_count
-    
+    """Flood detection and outbound rate limiting.
+
+    Callbacks to the IRC layer go through `adapter` (IRCAdapter protocol):
+    send(), is_op(), is_exempt(). Adapter methods are never invoked while
+    the internal lock is held.
+    """
+
+    def __init__(
+        self,
+        adapter: IRCAdapter,
+        config: Optional[Config] = None,
+        clock: Callable[[], float] = time.monotonic,
+        timer: TimerFn = _default_timer,
+        logger: Optional[logging.Logger] = None,
+        start_cleanup: bool = True,
+    ):
+        self.adapter = adapter
+        self.config = config or Config()
+        self._clock = clock
+        self._timer = timer
+        self.log = logger or log
+
+        self._timestamps: Dict[str, List[float]] = {}
+        self._repeats: Dict[str, List[Tuple[float, str]]] = {}
+        self.ignore_list: Dict[str, float] = {}
+
+        self._out_queue: Deque[Tuple[str, str, str]] = deque()
+        self._out_count = 0
+        self._out_last_ms: float = 0.0
+
+        self._lock = threading.RLock()
+        self._stop = threading.Event()
+        self._cleanup_thread: Optional[threading.Thread] = None
+        if start_cleanup:
+            self._cleanup_thread = threading.Thread(target=self._cleanup_loop, daemon=True)
+            self._cleanup_thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._cleanup_thread:
+            self._cleanup_thread.join(timeout=1)
+
+    # -- flood checks (pure state mutations; no adapter calls) --
+
+    def _prune(self, xs: List[float], window: int) -> List[float]:
+        cutoff = self._clock() - window
+        return [t for t in xs if t > cutoff]
+
+    def _check_flood(self, key: str, category: str, max_count: int, window: int) -> bool:
+        idx = f"{category},{key}"
+        now = self._clock()
+        with self._lock:
+            ts = [t for t in self._timestamps.get(idx, []) if t > now - window]
+            ts.append(now)
+            self._timestamps[idx] = ts
+            return len(ts) > max_count
+
     def _check_repeat(self, nick: str, chan: str, text: str) -> bool:
-        """Check repeat flood (tracks message content)"""
-        with self.lock:
-            idx = f"repeat,{nick},{chan}"
-            now = time.time()
-            
-            # Initialize if not exists
-            if idx not in self.flood_data:
-                self.flood_data[idx] = []
-            
-            # Prune old entries
-            cutoff = now - self.repeat_time_window
-            self.flood_data[idx] = [(ts, txt) for ts, txt in self.flood_data[idx] if ts > cutoff]
-            
-            # Add current message
-            self.flood_data[idx].append((now, text))
-            
-            # Count identical messages
-            count = sum(1 for ts, txt in self.flood_data[idx] if txt == text)
-            
-            return count > self.repeat_max_count
-    
-    def _take_action(self, nick: str, uhost: str, hand: str, chan: str, reason: str, 
-                    send_command: Callable[[str], None], is_op: Callable[[str], bool]):
-        """Handle detected flood"""
-        mask = self._make_mask(nick, uhost)
-        print(f"antiflood: {reason} from {nick} ({uhost}) on {chan} - action: {self.action}")
-        
-        if self.action == "ignore":
-            # Auto-ignore like irssi autoignore
-            self.ignore_list[mask] = time.time() + self.ignore_duration
-            # In a real implementation, you'd call the IRC client's ignore function
-            print(f"antiflood: ignored {mask} for {self.ignore_duration} seconds")
-        
-        elif self.action == "kick":
-            send_command(f"KICK {chan} {nick} :Flood detected: {reason}")
-        
-        elif self.action == "ban":
-            if is_op(chan):
-                send_command(f"MODE {chan} +b {mask}")
-                # Schedule unban
-                threading.Timer(self.ban_time / 1000, lambda: self._remove_ban(chan, mask, send_command)).start()
-        
-        elif self.action == "kickban":
-            if is_op(chan):
-                send_command(f"MODE {chan} +b {mask}")
-                send_command(f"KICK {chan} {nick} :Flood detected: {reason}")
-                # Schedule unban
-                threading.Timer(self.ban_time / 1000, lambda: self._remove_ban(chan, mask, send_command)).start()
-    
-    def _remove_ban(self, chan: str, mask: str, send_command: Callable[[str], None]):
-        """Remove a ban after timeout"""
-        if send_command and chan and mask:
-            send_command(f"MODE {chan} -b {mask}")
-            print(f"antiflood: removed ban {mask} on {chan}")
-    
-    def _is_exempt(self, hand: str, chan: Optional[str] = None) -> bool:
-        """Check if user is exempt from flood checks"""
-        # In a real implementation, this would check user flags
-        # For now, we'll return False (no exemptions)
-        return False
-    
-    def _is_ignored(self, nick: str, uhost: str) -> bool:
-        """Check if user is ignored"""
-        mask = self._make_mask(nick, uhost)
-        with self.lock:
-            if mask in self.ignore_list:
-                if time.time() < self.ignore_list[mask]:
-                    return True
-                else:
-                    del self.ignore_list[mask]
-        return False
-    
-    # Public methods for IRC event handlers
-    
-    def on_pubmsg(self, nick: str, uhost: str, hand: str, chan: str, text: str,
-                  send_command: Callable[[str], None], is_op: Callable[[str], bool]) -> bool:
-        """Handle public message flood detection"""
-        if self._is_exempt(hand, chan):
-            return False
-        
-        if self._is_ignored(nick, uhost):
-            return False
-        
-        # Message flood (per nick per channel)
-        key = f"{nick},{chan}"
-        if self._check_flood(key, "msg", self.msg_max_count, self.msg_time_window):
-            self._take_action(nick, uhost, hand, chan, 
-                            f"message flood ({self.msg_max_count} msgs in {self.msg_time_window}s)",
-                            send_command, is_op)
-            return True
-        
-        # Repeat flood
-        if self._check_repeat(nick, chan, text):
-            self._take_action(nick, uhost, hand, chan, "repeat flood",
-                            send_command, is_op)
-            return True
-        
-        return False
-    
-    def on_privmsg(self, nick: str, uhost: str, hand: str, text: str,
-                   send_command: Callable[[str], None]) -> bool:
-        """Handle private message flood detection"""
-        if self._is_exempt(hand):
-            return False
-        
-        if self._is_ignored(nick, uhost):
-            return False
-        
-        key = f"{nick},priv"
-        if self._check_flood(key, "msg", self.msg_max_count, self.msg_time_window):
-            mask = self._make_mask(nick, uhost)
-            self.ignore_list[mask] = time.time() + self.ignore_duration
-            print(f"antiflood: private msg flood from {nick} ({uhost}) - ignored")
-            return True
-        
-        return False
-    
-    def on_ctcp(self, nick: str, uhost: str, hand: str, dest: str, keyword: str, text: str) -> bool:
-        """Handle CTCP flood protection"""
-        if self._is_exempt(hand):
-            return False
-        
-        # Drop oversized CTCP payload (irssi PING kludge)
-        if len(text) > self.ctcp_max_payload:
-            print(f"antiflood: dropped oversized CTCP {keyword} from {nick} (payload {len(text)} bytes)")
-            return True
-        
-        key = nick
-        if self._check_flood(key, "ctcp", self.ctcp_max_count, self.ctcp_time_window):
-            mask = self._make_mask(nick, uhost)
-            self.ignore_list[mask] = time.time() + self.ignore_duration
-            print(f"antiflood: CTCP flood from {nick} ({uhost}) - ignored")
-            return True
-        
-        return False
-    
-    def on_join(self, nick: str, uhost: str, hand: str, chan: str,
-                send_command: Callable[[str], None], is_op: Callable[[str], bool]) -> bool:
-        """Handle join flood detection"""
-        if self._is_exempt(hand, chan):
-            return False
-        
-        key = f"{nick},{chan}"
-        if self._check_flood(key, "joinpart", self.jp_max_count, self.jp_time_window):
-            self._take_action(nick, uhost, hand, chan, "join/part flood",
-                            send_command, is_op)
-            return True
-        
-        return False
-    
-    def on_part(self, nick: str, uhost: str, hand: str, chan: str, text: str,
-                send_command: Callable[[str], None], is_op: Callable[[str], bool]) -> bool:
-        """Handle part flood detection"""
-        if self._is_exempt(hand, chan):
-            return False
-        
-        key = f"{nick},{chan}"
-        if self._check_flood(key, "joinpart", self.jp_max_count, self.jp_time_window):
-            # Can't kick someone who already parted, but we can ban
-            if is_op(chan):
-                mask = self._make_mask(nick, uhost)
-                send_command(f"MODE {chan} +b {mask}")
-                threading.Timer(self.ban_time / 1000, lambda: self._remove_ban(chan, mask, send_command)).start()
-                print(f"antiflood: join/part flood from {nick} ({uhost}) on {chan} - banned")
-            return True
-        
-        return False
-    
-    def on_nick(self, nick: str, uhost: str, hand: str, chan: str, newnick: str,
-                send_command: Callable[[str], None], is_op: Callable[[str], bool]) -> bool:
-        """Handle nick-change flood detection"""
-        if self._is_exempt(hand, chan):
-            return False
-        
-        key = f"{nick},{chan}"
-        if self._check_flood(key, "nick", self.nick_max_count, self.nick_time_window):
-            self._take_action(newnick, uhost, hand, chan, "nick-change flood",
-                            send_command, is_op)
-            return True
-        
-        return False
-    
-    def on_pubmsg_chanflood(self, nick: str, uhost: str, hand: str, chan: str, text: str,
-                            send_command: Callable[[str], None], is_op: Callable[[str], bool]) -> bool:
-        """Handle channel-wide flood detection"""
-        if self._is_exempt(hand, chan):
-            return False
-        
-        idx = f"chanflood,{chan}"
-        now = time.time()
-        
-        with self.lock:
-            # Initialize if not exists
-            if idx not in self.flood_data:
-                self.flood_data[idx] = []
-            
-            # Prune old timestamps
-            self.flood_data[idx] = self._prune_timestamps(self.flood_data[idx], 5)
-            
-            # Append current timestamp
-            self.flood_data[idx].append(now)
-            
-            # If >10 messages from anyone in 5 seconds, set +m for 30 seconds
-            if len(self.flood_data[idx]) > 10:
-                if is_op(chan):
-                    print(f"antiflood: channel flood detected on {chan} - setting +m")
-                    send_command(f"MODE {chan} +m")
-                    threading.Timer(30, lambda: self._unset_moderated(chan, send_command)).start()
-                    self.flood_data[idx] = []
-            
-        return False
-    
-    def _unset_moderated(self, chan: str, send_command: Callable[[str], None]):
-        """Remove moderated mode after timeout"""
-        if send_command and chan:
-            send_command(f"MODE {chan} -m")
-            print(f"antiflood: removed +m on {chan}")
-    
-    def queue_msg(self, msg_type: str, target: str, text: str,
-                  send_command: Callable[[str], None]):
-        """Queue outbound message with rate limiting"""
-        with self.lock:
-            now = time.time() * 1000  # Convert to milliseconds
-            elapsed = now - self.out_last_send
-            
-            # Reset burst counter if enough time has passed
-            if elapsed > self.out_queue_speed:
-                self.out_count = 0
-            
-            if self.out_count < self.out_burst_max:
-                # Send immediately (burst)
-                self._send_out(msg_type, target, text, send_command)
-                self.out_count += 1
-                self.out_last_send = now
-            else:
-                # Queue for later delivery
-                self.out_queue.append((msg_type, target, text))
-                # Schedule drain if not already running
-                if len(self.out_queue) == 1:
-                    threading.Timer(self.out_queue_speed / 1000, lambda: self._drain_queue(send_command)).start()
-    
-    def _send_out(self, msg_type: str, target: str, text: str,
-                  send_command: Callable[[str], None]):
-        """Send a message immediately"""
-        if msg_type == "privmsg":
-            send_command(f"PRIVMSG {target} :{text}")
-        elif msg_type == "notice":
-            send_command(f"NOTICE {target} :{text}")
-        elif msg_type == "action":
-            send_command(f"PRIVMSG {target} :\001ACTION {text}\001")
-    
-    def _drain_queue(self, send_command: Callable[[str], None]):
-        """Process queued messages"""
-        with self.lock:
-            if len(self.out_queue) == 0:
-                return
-            
-            msg_type, target, text = self.out_queue.popleft()
-            self._send_out(msg_type, target, text, send_command)
-            self.out_last_send = time.time() * 1000
-            
-            # Schedule next if more queued
-            if len(self.out_queue) > 0:
-                threading.Timer(self.out_queue_speed / 1000, lambda: self._drain_queue(send_command)).start()
-    
-    # Public helper methods for sending rate-limited messages
-    
-    def say(self, chan: str, text: str, send_command: Callable[[str], None]):
-        """Send a message to a channel with rate limiting"""
-        self.queue_msg("privmsg", chan, text, send_command)
-    
-    def notice(self, target: str, text: str, send_command: Callable[[str], None]):
-        """Send a notice with rate limiting"""
-        self.queue_msg("notice", target, text, send_command)
-    
-    def _cleanup_loop(self):
-        """Periodic cleanup of stale flood data"""
-        while True:
-            time.sleep(self.cleanup_interval / 1000)
-            self._cleanup()
-    
-    def _cleanup(self):
-        """Clean up stale flood data and expired ignores"""
-        with self.lock:
-            now = time.time()
-            
-            # Purge old flood entries (anything older than 60 seconds)
-            keys_to_remove = []
-            for key, timestamps in self.flood_data.items():
-                # Handle both simple timestamps and tuples (for repeat detection)
-                if timestamps and isinstance(timestamps[0], tuple):
-                    # For tuples (timestamp, text), prune based on timestamp
-                    self.flood_data[key] = [(ts, txt) for ts, txt in timestamps if ts > now - 60]
-                else:
-                    # For simple timestamps
-                    self.flood_data[key] = self._prune_timestamps(timestamps, 60)
-                
-                if len(self.flood_data[key]) == 0:
-                    keys_to_remove.append(key)
-            
-            for key in keys_to_remove:
-                del self.flood_data[key]
-            
-            # Purge expired ignores
-            masks_to_remove = []
-            for mask, expiry in self.ignore_list.items():
-                if expiry <= now:
-                    masks_to_remove.append(mask)
-            
-            for mask in masks_to_remove:
+        idx = f"{nick},{chan}"
+        now = self._clock()
+        window = self.config.repeat_time_window
+        with self._lock:
+            entries = [(t, m) for (t, m) in self._repeats.get(idx, []) if t > now - window]
+            entries.append((now, text))
+            self._repeats[idx] = entries
+            return sum(1 for (_, m) in entries if m == text) > self.config.repeat_max_count
+
+    def _is_ignored(self, uhost: str) -> bool:
+        mask = make_mask(uhost)
+        now = self._clock()
+        with self._lock:
+            exp = self.ignore_list.get(mask)
+            if exp is None:
+                return False
+            if exp <= now:
                 del self.ignore_list[mask]
-    
-    # Configuration methods
-    
-    def set_config(self, param: str, value):
-        """Set configuration parameter"""
-        if hasattr(self, param):
-            setattr(self, param, value)
+                return False
+            return True
+
+    def _add_ignore(self, mask: str, duration: int) -> None:
+        with self._lock:
+            self.ignore_list[mask] = self._clock() + duration
+
+    # -- actions (adapter calls, lock not held) --
+
+    def _take_action(self, nick: str, uhost: str, chan: str, reason: str) -> None:
+        mask = make_mask(uhost)
+        action = self.config.action
+        self.log.info("%s from %s (%s) on %s - action: %s", reason, nick, uhost, chan, action)
+
+        if action == "ignore":
+            self._add_ignore(mask, self.config.ignore_duration)
+            return
+        if action in ("ban", "kickban"):
+            if self.adapter.is_op(chan):
+                self.adapter.send(f"MODE {chan} +b {mask}")
+                self._timer(float(self.config.ban_time), lambda: self._remove_ban(chan, mask))
+        if action in ("kick", "kickban"):
+            self.adapter.send(f"KICK {chan} {nick} :Flood detected: {reason}")
+
+    def _remove_ban(self, chan: str, mask: str) -> None:
+        if self.adapter.is_op(chan):
+            self.adapter.send(f"MODE {chan} -b {mask}")
+            self.log.info("removed ban %s on %s", mask, chan)
+
+    def _unset_moderated(self, chan: str) -> None:
+        if self.adapter.is_op(chan):
+            self.adapter.send(f"MODE {chan} -m")
+            self.log.info("removed +m on %s", chan)
+
+    # -- event handlers --
+
+    def on_pubmsg(self, nick: str, uhost: str, hand: str, chan: str, text: str) -> bool:
+        if self.adapter.is_exempt(hand, chan) or self._is_ignored(uhost):
+            return False
+        c = self.config
+        if self._check_flood(f"{nick},{chan}", "msg", c.msg_max_count, c.msg_time_window):
+            self._take_action(nick, uhost, chan,
+                              f"message flood ({c.msg_max_count} msgs in {c.msg_time_window}s)")
+            return True
+        if self._check_repeat(nick, chan, text):
+            self._take_action(nick, uhost, chan, "repeat flood")
             return True
         return False
-    
-    def get_config(self, param: str):
-        """Get configuration parameter"""
-        return getattr(self, param, None)
-    
-    def get_status(self) -> Dict[str, str]:
-        """Get current status as a dictionary"""
-        return {
-            "message_flood": f"{self.msg_max_count} msgs / {self.msg_time_window}s",
-            "ctcp_flood": f"{self.ctcp_max_count} msgs / {self.ctcp_time_window}s",
-            "join_part_flood": f"{self.jp_max_count} events / {self.jp_time_window}s",
-            "nick_flood": f"{self.nick_max_count} changes / {self.nick_time_window}s",
-            "repeat_flood": f"{self.repeat_max_count} msgs / {self.repeat_time_window}s",
-            "action": self.action,
-            "ignore_duration": f"{self.ignore_duration}s",
-            "ban_time": f"{self.ban_time}s"
-        }
-    
-    def reset(self):
-        """Reset all flood tracking data"""
-        with self.lock:
-            self.flood_data.clear()
+
+    def on_privmsg(self, nick: str, uhost: str, hand: str, text: str) -> bool:
+        if self.adapter.is_exempt(hand) or self._is_ignored(uhost):
+            return False
+        c = self.config
+        if self._check_flood(f"{nick},priv", "msg", c.msg_max_count, c.msg_time_window):
+            self._add_ignore(make_mask(uhost), c.ignore_duration)
+            self.log.info("private msg flood from %s (%s) - ignored", nick, uhost)
+            return True
+        return False
+
+    def on_ctcp(self, nick: str, uhost: str, hand: str, dest: str, keyword: str, text: str) -> bool:
+        if self.adapter.is_exempt(hand):
+            return False
+        c = self.config
+        if len(text) > c.ctcp_max_payload:
+            self.log.info("dropped oversized CTCP %s from %s (%d bytes)", keyword, nick, len(text))
+            return True
+        if self._check_flood(nick, "ctcp", c.ctcp_max_count, c.ctcp_time_window):
+            self._add_ignore(make_mask(uhost), c.ignore_duration)
+            self.log.info("CTCP flood from %s (%s) - ignored", nick, uhost)
+            return True
+        return False
+
+    def on_join(self, nick: str, uhost: str, hand: str, chan: str) -> bool:
+        if self.adapter.is_exempt(hand, chan):
+            return False
+        c = self.config
+        if self._check_flood(f"{nick},{chan}", "joinpart", c.jp_max_count, c.jp_time_window):
+            self._take_action(nick, uhost, chan, "join/part flood")
+            return True
+        return False
+
+    def on_part(self, nick: str, uhost: str, hand: str, chan: str, text: str) -> bool:
+        if self.adapter.is_exempt(hand, chan):
+            return False
+        c = self.config
+        if self._check_flood(f"{nick},{chan}", "joinpart", c.jp_max_count, c.jp_time_window):
+            if self.adapter.is_op(chan):
+                mask = make_mask(uhost)
+                self.adapter.send(f"MODE {chan} +b {mask}")
+                self._timer(float(c.ban_time), lambda: self._remove_ban(chan, mask))
+                self.log.info("join/part flood from %s (%s) on %s - banned", nick, uhost, chan)
+            return True
+        return False
+
+    def on_nick(self, nick: str, uhost: str, hand: str, chan: str, newnick: str) -> bool:
+        if self.adapter.is_exempt(hand, chan):
+            return False
+        c = self.config
+        if self._check_flood(f"{nick},{chan}", "nick", c.nick_max_count, c.nick_time_window):
+            self._take_action(newnick, uhost, chan, "nick-change flood")
+            return True
+        return False
+
+    def on_pubmsg_chanflood(self, nick: str, uhost: str, hand: str, chan: str, text: str) -> bool:
+        if self.adapter.is_exempt(hand, chan):
+            return False
+        c = self.config
+        idx = f"chanflood,{chan}"
+        now = self._clock()
+        trigger = False
+        with self._lock:
+            ts = [t for t in self._timestamps.get(idx, []) if t > now - c.chan_flood_window]
+            ts.append(now)
+            if len(ts) > c.chan_flood_max:
+                trigger = True
+                ts = []
+            self._timestamps[idx] = ts
+        if trigger and self.adapter.is_op(chan):
+            self.log.info("channel flood on %s - setting +m", chan)
+            self.adapter.send(f"MODE {chan} +m")
+            self._timer(float(c.chan_moderated_time), lambda: self._unset_moderated(chan))
+        return False
+
+    # -- outbound rate limiting --
+
+    def queue_msg(self, msg_type: str, target: str, text: str) -> None:
+        speed = self.config.out_queue_speed_ms
+        now_ms = self._clock() * 1000
+        send_now = False
+        schedule_drain = False
+        with self._lock:
+            if now_ms - self._out_last_ms > speed:
+                self._out_count = 0
+            if self._out_count < self.config.out_burst_max:
+                self._out_count += 1
+                self._out_last_ms = now_ms
+                send_now = True
+            else:
+                self._out_queue.append((msg_type, target, text))
+                schedule_drain = len(self._out_queue) == 1
+        if send_now:
+            self._send_out(msg_type, target, text)
+        if schedule_drain:
+            self._timer(speed / 1000.0, self._drain_queue)
+
+    def _send_out(self, msg_type: str, target: str, text: str) -> None:
+        if msg_type == "privmsg":
+            self.adapter.send(f"PRIVMSG {target} :{text}")
+        elif msg_type == "notice":
+            self.adapter.send(f"NOTICE {target} :{text}")
+        elif msg_type == "action":
+            self.adapter.send(f"PRIVMSG {target} :\x01ACTION {text}\x01")
+
+    def _drain_queue(self) -> None:
+        with self._lock:
+            if not self._out_queue:
+                return
+            item = self._out_queue.popleft()
+            self._out_last_ms = self._clock() * 1000
+            more = bool(self._out_queue)
+        self._send_out(*item)
+        if more:
+            self._timer(self.config.out_queue_speed_ms / 1000.0, self._drain_queue)
+
+    def say(self, chan: str, text: str) -> None:
+        self.queue_msg("privmsg", chan, text)
+
+    def notice(self, target: str, text: str) -> None:
+        self.queue_msg("notice", target, text)
+
+    # -- housekeeping --
+
+    def _cleanup_loop(self) -> None:
+        while not self._stop.wait(self.config.cleanup_interval_s):
+            self._cleanup()
+
+    def _cleanup(self) -> None:
+        now = self._clock()
+        with self._lock:
+            for key in list(self._timestamps):
+                pruned = [t for t in self._timestamps[key] if t > now - 60]
+                if pruned:
+                    self._timestamps[key] = pruned
+                else:
+                    del self._timestamps[key]
+            for key in list(self._repeats):
+                pruned = [(t, m) for (t, m) in self._repeats[key] if t > now - 60]
+                if pruned:
+                    self._repeats[key] = pruned
+                else:
+                    del self._repeats[key]
+            for mask in list(self.ignore_list):
+                if self.ignore_list[mask] <= now:
+                    del self.ignore_list[mask]
+
+    def reset(self) -> None:
+        with self._lock:
+            self._timestamps.clear()
+            self._repeats.clear()
             self.ignore_list.clear()
 
+    def get_status(self) -> Dict[str, str]:
+        c = self.config
+        return {
+            "message_flood": f"{c.msg_max_count} msgs / {c.msg_time_window}s",
+            "ctcp_flood": f"{c.ctcp_max_count} msgs / {c.ctcp_time_window}s",
+            "join_part_flood": f"{c.jp_max_count} events / {c.jp_time_window}s",
+            "nick_flood": f"{c.nick_max_count} changes / {c.nick_time_window}s",
+            "repeat_flood": f"{c.repeat_max_count} msgs / {c.repeat_time_window}s",
+            "action": c.action,
+            "ignore_duration": f"{c.ignore_duration}s",
+            "ban_time": f"{c.ban_time}s",
+        }
 
-# Example usage with a simple IRC client
+
+# ---------------------------------------------------------------------------
+# Example IRC client
+# ---------------------------------------------------------------------------
 if __name__ == "__main__":
     import socket
     import sys
-    
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
+
     class SimpleIRCClient:
-        def __init__(self, server, port, nick, channels):
+        def __init__(self, server: str, port: int, nick: str, channels: List[str]):
             self.server = server
             self.port = port
             self.nick = nick
             self.channels = channels
-            self.socket = None
-            self.antiflood = AntiFlood()
-            
-        def connect(self):
+            self.socket: Optional[socket.socket] = None
+            self.antiflood = AntiFlood(adapter=self)
+
+        # IRCAdapter protocol
+        def send(self, command: str) -> None:
+            if self.socket:
+                self.socket.sendall((command + "\r\n").encode())
+                print(f"-> {command}")
+
+        def is_op(self, chan: str) -> bool:
+            return True  # TODO: track channel modes
+
+        def is_exempt(self, hand: str, chan: Optional[str] = None) -> bool:
+            return False
+
+        def connect(self) -> None:
             self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             self.socket.connect((self.server, self.port))
-            
-            # Send initial IRC commands
             self.send(f"NICK {self.nick}")
             self.send(f"USER {self.nick} 0 * :{self.nick}")
-            
-            # Join channels
             for channel in self.channels:
                 self.send(f"JOIN {channel}")
-        
-        def send(self, command):
-            """Send raw IRC command"""
-            if self.socket:
-                self.socket.send((command + "\r\n").encode())
-                print(f"-> {command}")
-        
-        def is_op(self, channel):
-            """Check if bot is op in channel (simplified)"""
-            # In a real implementation, you'd track your own mode
-            return True
-        
-        def run(self):
-            """Main IRC loop with automatic reconnection"""
-            max_reconnect_attempts = 5
-            reconnect_delay = 10  # seconds
-            
-            while max_reconnect_attempts > 0:
+
+        def run(self) -> None:
+            delay = 10
+            attempts = 5
+            while attempts > 0:
                 try:
                     self.connect()
-                    buffer = ""
-                    
+                    buf = ""
                     while True:
-                        try:
-                            data = self.socket.recv(1024).decode()
-                            if not data:
-                                print("Connection closed by server")
-                                break
-                            
-                            buffer += data
-                            while "\n" in buffer:
-                                line, buffer = buffer.split("\n", 1)
-                                line = line.strip()
-                                if line:
-                                    self.handle_line(line)
-                        except socket.timeout:
-                            # Send PING to keep connection alive
-                            self.send("PING :keepalive")
-                            continue
-                        except ConnectionResetError:
-                            print("Connection reset by peer")
+                        data = self.socket.recv(4096).decode(errors="replace")
+                        if not data:
                             break
-                        except Exception as e:
-                            print(f"Error in main loop: {e}")
-                            break
-                    
-                except ConnectionRefusedError:
-                    print(f"Connection refused. Retrying in {reconnect_delay} seconds...")
-                except Exception as e:
-                    print(f"Connection error: {e}")
-                
-                # Reconnect logic
-                max_reconnect_attempts -= 1
-                if max_reconnect_attempts > 0:
-                    print(f"Reconnecting in {reconnect_delay} seconds... (attempts left: {max_reconnect_attempts})")
-                    time.sleep(reconnect_delay)
-                    reconnect_delay = min(reconnect_delay * 2, 60)  # Exponential backoff, max 60s
-                else:
-                    print("Max reconnection attempts reached. Giving up.")
-        
-        def handle_line(self, line):
-            """Handle IRC line"""
-            print(f"<- {line}")
-            
-            parts = line.split()
-            if len(parts) < 2:
+                        buf += data
+                        while "\n" in buf:
+                            line, buf = buf.split("\n", 1)
+                            self.handle_line(line.strip())
+                except (ConnectionError, OSError) as e:
+                    log.warning("connection error: %s", e)
+                attempts -= 1
+                if attempts > 0:
+                    time.sleep(delay)
+                    delay = min(delay * 2, 60)
+
+        def handle_line(self, line: str) -> None:
+            if not line:
                 return
-            
-            prefix = parts[0]
-            command = parts[1]
-            
-            # Extract nick and uhost from prefix
-            if prefix.startswith(":"):
-                prefix = prefix[1:]
-                if "!" in prefix:
-                    nick, uhost = prefix.split("!", 1)
+            print(f"<- {line}")
+            nick, uhost, command, params = parse_irc_line(line)
+            if command == "PING":
+                self.send(f"PONG :{params[0] if params else ''}")
+                return
+            if command == "PRIVMSG" and len(params) >= 2:
+                target, text = params[0], params[1]
+                if text.startswith("\x01") and text.endswith("\x01") and len(text) >= 2:
+                    inner = text[1:-1]
+                    keyword, _, ctcp_text = inner.partition(" ")
+                    self.antiflood.on_ctcp(nick, uhost, "", target, keyword, ctcp_text)
+                elif target.startswith("#"):
+                    self.antiflood.on_pubmsg(nick, uhost, "", target, text)
+                    self.antiflood.on_pubmsg_chanflood(nick, uhost, "", target, text)
                 else:
-                    nick = prefix
-                    uhost = ""
-            else:
-                nick = ""
-                uhost = ""
-            
-            # Handle different IRC commands
-            if command == "PRIVMSG":
-                if len(parts) >= 3:
-                    target = parts[2]
-                    text = " ".join(parts[3:])[1:]  # Remove leading :
-                    
-                    if text.startswith("\001"):
-                        # CTCP
-                        ctcp_parts = text[1:].split("\001", 1)
-                        if len(ctcp_parts) >= 2:
-                            keyword = ctcp_parts[0]
-                            ctcp_text = ctcp_parts[1]
-                            self.antiflood.on_ctcp(nick, uhost, "", target, keyword, ctcp_text)
-                    elif target.startswith("#"):
-                        # Channel message
-                        self.antiflood.on_pubmsg(nick, uhost, "", target, text, self.send, self.is_op)
-                        self.antiflood.on_pubmsg_chanflood(nick, uhost, "", target, text, self.send, self.is_op)
-                    else:
-                        # Private message
-                        self.antiflood.on_privmsg(nick, uhost, "", text, self.send)
-            
-            elif command == "JOIN":
-                if len(parts) >= 2:
-                    chan = parts[2]
-                    self.antiflood.on_join(nick, uhost, "", chan, self.send, self.is_op)
-            
-            elif command == "PART":
-                if len(parts) >= 3:
-                    chan = parts[2]
-                    text = " ".join(parts[3:])[1:] if parts[3].startswith(":") else ""
-                    self.antiflood.on_part(nick, uhost, "", chan, text, self.send, self.is_op)
-            
-            elif command == "NICK":
-                if len(parts) >= 2:
-                    newnick = parts[2]
-                    # For simplicity, we'll use the first channel we're in
-                    if self.channels:
-                        self.antiflood.on_nick(nick, uhost, "", self.channels[0], newnick, self.send, self.is_op)
-            
-            # Handle PING/PONG
-            elif command == "PING":
-                if len(parts) >= 2:
-                    self.send(f"PONG {parts[2]}")
-    
+                    self.antiflood.on_privmsg(nick, uhost, "", text)
+            elif command == "JOIN" and params:
+                self.antiflood.on_join(nick, uhost, "", params[0])
+            elif command == "PART" and params:
+                text = params[1] if len(params) > 1 else ""
+                self.antiflood.on_part(nick, uhost, "", params[0], text)
+            elif command == "NICK" and params:
+                if self.channels:
+                    self.antiflood.on_nick(nick, uhost, "", self.channels[0], params[0])
+
     if len(sys.argv) < 5:
         print("Usage: python antiflood.py <server> <port> <nick> <channel1> [<channel2> ...]")
         sys.exit(1)
-    
-    # Set socket timeout for keepalive
-    socket.setdefaulttimeout(300)  # 5 minutes
-    
-    server = sys.argv[1]
-    port = int(sys.argv[2])
-    nick = sys.argv[3]
-    channels = sys.argv[4:]
-    
-    client = SimpleIRCClient(server, port, nick, channels)
-    client.connect()
+
+    client = SimpleIRCClient(sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4:])
     client.run()

@@ -4,12 +4,11 @@ FROM python:3.12-slim
 
 WORKDIR /app
 
-COPY . .
+COPY requirements.txt .
+RUN python -m pip install --no-cache-dir -r requirements.txt
 
-# No external dependencies needed
-RUN python -m pip install --no-cache-dir -r requirements.txt || true
+COPY antiflood.py test_antiflood.py ./
 
-# Set default command
-CMD ["python3", "antiflood.py"]
+ENTRYPOINT ["python3", "antiflood.py"]
 
-# Usage: docker run -it irc-antiflood-bot irc.server.com 6667 MyBot #channel
+# Usage: docker run -it --rm irc-antiflood-bot irc.server.com 6667 MyBot '#channel'
