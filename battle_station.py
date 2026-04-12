@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""antiflood.py - IRC anti-flood module (Python port of antiflood.tcl)."""
+"""battle_station.py - IRC anti-flood module (Python port of antiflood.tcl)."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Callable, Deque, Dict, List, Optional, Protocol, Tuple
 
-log = logging.getLogger("antiflood")
+log = logging.getLogger("battle_station")
 
 
 class IRCAdapter(Protocol):
@@ -403,11 +403,13 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
 
     class SimpleIRCClient:
-        def __init__(self, server: str, port: int, nick: str, channels: List[str]):
+        def __init__(self, server: str, port: int, nick: str, channels: List[str],
+                     password: Optional[str] = None):
             self.server = server
             self.port = port
             self.nick = nick
             self.channels = channels
+            self.password = password
             self.socket: Optional[socket.socket] = None
             self.antiflood = AntiFlood(adapter=self)
 
@@ -428,8 +430,6 @@ if __name__ == "__main__":
             self.socket.connect((self.server, self.port))
             self.send(f"NICK {self.nick}")
             self.send(f"USER {self.nick} 0 * :{self.nick}")
-            for channel in self.channels:
-                self.send(f"JOIN {channel}")
 
         def run(self) -> None:
             delay = 10
@@ -461,6 +461,12 @@ if __name__ == "__main__":
             if command == "PING":
                 self.send(f"PONG :{params[0] if params else ''}")
                 return
+            if command == "001":
+                if self.password:
+                    self.send(f"PRIVMSG NickServ :IDENTIFY {self.password}")
+                for channel in self.channels:
+                    self.send(f"JOIN {channel}")
+                return
             if command == "PRIVMSG" and len(params) >= 2:
                 target, text = params[0], params[1]
                 if text.startswith("\x01") and text.endswith("\x01") and len(text) >= 2:
@@ -481,9 +487,24 @@ if __name__ == "__main__":
                 if self.channels:
                     self.antiflood.on_nick(nick, uhost, "", self.channels[0], params[0])
 
-    if len(sys.argv) < 5:
-        print("Usage: python antiflood.py <server> <port> <nick> <channel1> [<channel2> ...]")
-        sys.exit(1)
+    import argparse
+    import os
 
-    client = SimpleIRCClient(sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4:])
+    parser = argparse.ArgumentParser(description="IRC anti-flood bot")
+    parser.add_argument("--server", required=True, help="IRC server hostname")
+    parser.add_argument("--port", type=int, default=6667, help="IRC server port")
+    parser.add_argument("--nick", required=True, help="Bot nickname")
+    parser.add_argument("--channel", action="append", required=True,
+                        dest="channels", help="Channel to join (repeatable)")
+    parser.add_argument("--password", default=os.environ.get("IRC_PASSWORD"),
+                        help="NickServ password (or set IRC_PASSWORD env var)")
+    args = parser.parse_args()
+
+    client = SimpleIRCClient(
+        server=args.server,
+        port=args.port,
+        nick=args.nick,
+        channels=args.channels,
+        password=args.password,
+    )
     client.run()

@@ -7,8 +7,8 @@ WORKDIR /app
 COPY requirements.txt .
 RUN python -m pip install --no-cache-dir -r requirements.txt
 
-COPY antiflood.py test_antiflood.py ./
+COPY battle_station.py test_battle_station.py ./
 
-ENTRYPOINT ["python3", "antiflood.py"]
+ENTRYPOINT ["python3", "battle_station.py"]
 
-# Usage: docker run -it --rm irc-antiflood-bot irc.server.com 6667 MyBot '#channel'
+# Usage: docker run -it --rm battle-station --server irc.server.com --port 6667 --nick MyBot --channel '#channel'

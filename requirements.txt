@@ -1,4 +1,4 @@
-# antiflood has no runtime dependencies — standard library only.
+# battle_station has no runtime dependencies — standard library only.
 # Requires Python 3.8+ (typing.Protocol, dataclasses).
 
 # Optional, for development:

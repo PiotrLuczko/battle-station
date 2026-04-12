@@ -20,7 +20,7 @@ A Python IRC anti-flood module, inspired by irssi 1.4.5's flood protection.
 
 ```bash
 git clone <repo-url>
-cd irc-antiflood-bot
+cd battle-station
 # No runtime dependencies. Python 3.8+ required.
 python3 -m pip install -r requirements.txt
 ```
@@ -30,11 +30,21 @@ python3 -m pip install -r requirements.txt
 ### As a standalone IRC bot
 
 ```bash
-python3 antiflood.py <server> <port> <nickname> <channel1> [<channel2> ...]
+python3 battle_station.py --server <host> --port <port> --nick <nickname> \
+    --channel <channel> [--channel <channel> ...] [--password <nickserv-password>]
 
 # Example:
-python3 antiflood.py irc.libera.chat 6667 MyBot '#mychannel'
+python3 battle_station.py --server irc.libera.chat --port 6667 --nick MyBot \
+    --channel '#mychannel'
+
+# With NickServ IDENTIFY (password can also come from IRC_PASSWORD env var):
+IRC_PASSWORD=secret python3 battle_station.py --server irc.libera.chat --nick MyBot \
+    --channel '#mychannel'
 ```
+
+If `--password` (or the `IRC_PASSWORD` environment variable) is supplied, the bot
+sends `PRIVMSG NickServ :IDENTIFY <password>` after receiving the server welcome
+(`001`), then joins the configured channels.
 
 ### As a module in your IRC client
 
@@ -42,7 +52,7 @@ The module talks to your IRC layer through an `IRCAdapter` protocol. Provide an 
 
 ```python
 from typing import Optional
-from antiflood import AntiFlood, Config
+from battle_station import AntiFlood, Config
 
 class MyAdapter:
     def send(self, command: str) -> None:
@@ -85,7 +95,7 @@ af.stop()  # stop the cleanup thread before process exit
 Configuration is a `Config` dataclass. Pass one at construction time:
 
 ```python
-from antiflood import AntiFlood, Config
+from battle_station import AntiFlood, Config
 
 af = AntiFlood(adapter, config=Config(
     msg_max_count=6,
@@ -125,7 +135,7 @@ All fields (with defaults):
 The module accepts an injectable `clock` and `timer`, so the test suite runs without real sleeps:
 
 ```bash
-python3 -m unittest test_antiflood -v
+python3 -m unittest test_battle_station -v
 ```
 
 37 tests, runs in well under a second.
@@ -133,9 +143,9 @@ python3 -m unittest test_antiflood -v
 ## Docker
 
 ```bash
-docker build -t irc-antiflood-bot .
-docker run -it --rm irc-antiflood-bot \
-    python3 antiflood.py irc.server.com 6667 MyBot '#channel'
+docker build -t battle-station .
+docker run -it --rm battle-station \
+    python3 battle_station.py --server irc.server.com --port 6667 --nick MyBot --channel '#channel'
 ```
 
 ## Development

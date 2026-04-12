@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Unit tests for antiflood.py."""
+"""Unit tests for battle_station.py."""
 
 import threading
 import unittest
 from typing import Callable, List, Tuple
 
-from antiflood import AntiFlood, Config, make_mask, parse_irc_line
+from battle_station import AntiFlood, Config, make_mask, parse_irc_line
 
 
 class FakeClock:
