@@ -1,6 +1,6 @@
 # IRC Anti-Flood Bot
 
-A Python IRC anti-flood module, ported from `antiflood.tcl` and inspired by irssi 1.4.5's flood protection.
+A Python IRC anti-flood module, inspired by irssi 1.4.5's flood protection.
 
 ## Features
 
