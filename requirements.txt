@@ -1,0 +1,6 @@
+# Core requirements - none needed for basic functionality
+# This file is provided for projects that want to use this as a dependency
+
+# For development/testing:
+# coverage>=5.0
+# pytest>=6.0
