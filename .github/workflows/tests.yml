@@ -21,6 +21,9 @@ jobs:
     - name: Run unit tests
       run: python -m unittest test_battle_station -v
 
+    - name: Run fuzz tests
+      run: python -m unittest test_fuzz -v
+
     - name: Test module import
       run: python -c "from battle_station import AntiFlood, Config, parse_irc_line"
 
@@ -33,5 +36,5 @@ jobs:
       with:
         python-version: "3.12"
     - run: python -m pip install coverage
-    - run: python -m coverage run -m unittest test_battle_station
+    - run: python -m coverage run -m unittest test_battle_station test_fuzz
     - run: python -m coverage report -m

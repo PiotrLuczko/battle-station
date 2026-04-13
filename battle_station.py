@@ -1,5 +1,24 @@
 #!/usr/bin/env python3
-"""battle_station.py - IRC anti-flood module (Python port of antiflood.tcl)."""
+"""battle_station.py - IRC anti-flood module (Python port of antiflood.tcl).
+
+Python idioms used in this file
+-------------------------------
+- `class Foo(Protocol):` defines a structural interface. Any object with
+  matching methods satisfies it; there is no `implements` keyword.
+- `@dataclass class Config:` auto-generates a constructor from the fields
+  declared below it, using each field's default if one is provided.
+- `Optional[X]` means "X or None". `Dict[K, V]`, `List[X]`, `Deque[X]` are
+  typed collections; `Deque` is a double-ended queue with O(1) push/pop
+  on both ends.
+- `Callable[[ArgTypes...], ReturnType]` is the type of a function value.
+- Names starting with `_` are private by convention (not enforced).
+- `with some_lock:` acquires the lock on entry and releases it when the
+  block exits, even if an exception is raised.
+- `from __future__ import annotations` makes all type hints lazy strings
+  so they don't need to be evaluated at import time.
+- Method bodies written as `...` are placeholders — the three dots are a
+  literal token meaning "no implementation".
+"""
 
 from __future__ import annotations
 
@@ -13,12 +32,16 @@ from typing import Callable, Deque, Dict, List, Optional, Protocol, Tuple
 log = logging.getLogger("battle_station")
 
 
+# Structural interface. Any object that defines these three methods satisfies
+# `IRCAdapter` — no explicit `implements` declaration needed.
 class IRCAdapter(Protocol):
     def send(self, command: str) -> None: ...
     def is_op(self, chan: str) -> bool: ...
     def is_exempt(self, hand: str, chan: Optional[str] = None) -> bool: ...
 
 
+# @dataclass auto-generates a constructor from the typed fields below.
+# `Config()` uses all defaults; `Config(msg_max_count=6)` overrides only that one.
 @dataclass
 class Config:
     # Per-nick message flood (mirrors irssi flood_timecheck / flood_max_msgs)
@@ -64,10 +87,16 @@ class Config:
     max_tracked_ignores: int = 5000 # cap on active auto-ignore entries
 
 
+# Type alias for a "schedule a callback" function: takes a delay in seconds
+# and a zero-argument callback, returns anything. Tests inject a fake version
+# that records calls instead of actually sleeping.
 TimerFn = Callable[[float, Callable[[], None]], object]
 
 
 def _default_timer(delay: float, fn: Callable[[], None]) -> threading.Timer:
+    # threading.Timer runs `fn` once after `delay` seconds in a background
+    # thread. `daemon = True` means the process can exit without waiting
+    # for this thread to finish.
     t = threading.Timer(delay, fn)
     t.daemon = True
     t.start()
@@ -113,6 +142,9 @@ class AntiFlood:
     the internal lock is held.
     """
 
+    # __init__ is the constructor. `self` is the instance being built; every
+    # method takes `self` as its first parameter (Python doesn't pass it
+    # implicitly like some other languages do).
     def __init__(
         self,
         adapter: IRCAdapter,
@@ -123,13 +155,20 @@ class AntiFlood:
         start_cleanup: bool = True,
     ):
         self.adapter = adapter
+        # `x or y` returns y when x is None/empty — a common shorthand
+        # for "use x if given, otherwise fall back to y".
         self.config = config or Config()
         self._clock = clock
         self._timer = timer
         self.log = logger or log
 
-        # OrderedDicts give us LRU semantics (move_to_end on touch, popitem(last=False) to evict).
-        # Per-key deques are bounded at max_count+1 so the flood check is O(1) on the hot path.
+        # OrderedDict keeps insertion order and supports move_to_end() /
+        # popitem(last=False), which together give us LRU eviction: touched
+        # keys move to the back, the oldest (front) is dropped when we're
+        # over the cap. Per-key deques are bounded at max_count+1 so the
+        # flood check stays O(1) on the hot path.
+        # The quoted type annotations (in "...") are strings because these
+        # generic forms aren't subscriptable at runtime on older Pythons.
         self._timestamps: "OrderedDict[str, Deque[float]]" = OrderedDict()
         self._repeats: "OrderedDict[str, Deque[Tuple[float, int]]]" = OrderedDict()
         self.ignore_list: "OrderedDict[str, float]" = OrderedDict()
@@ -138,10 +177,15 @@ class AntiFlood:
         self._out_count = 0
         self._out_last_ms: float = 0.0
 
+        # RLock is a reentrant mutex: the same thread can acquire it
+        # multiple times without deadlocking itself.
         self._lock = threading.RLock()
+        # Event is a one-shot flag with a built-in wait(timeout) method —
+        # used here to signal the cleanup thread to stop.
         self._stop = threading.Event()
         self._cleanup_thread: Optional[threading.Thread] = None
         if start_cleanup:
+            # Background thread that won't block process exit (daemon=True).
             self._cleanup_thread = threading.Thread(target=self._cleanup_loop, daemon=True)
             self._cleanup_thread.start()
 
@@ -159,9 +203,12 @@ class AntiFlood:
             od.popitem(last=False)
 
     def _check_flood(self, key: str, category: str, max_count: int, window: int) -> bool:
+        # f"{category},{key}" is an f-string — values in {...} are inlined.
         idx = f"{category},{key}"
         now = self._clock()
         cutoff = now - window
+        # `with self._lock:` acquires the lock here and releases it
+        # automatically when the block ends, even on exception.
         with self._lock:
             dq = self._timestamps.get(idx)
             if dq is None:
@@ -347,6 +394,9 @@ class AntiFlood:
 
     # -- outbound rate limiting --
 
+    # Outbound messages are rate-limited to avoid the bot itself being
+    # kicked by the server for flooding. Up to `out_burst_max` messages go
+    # out immediately; further ones are queued and drained on a timer.
     def queue_msg(self, msg_type: str, target: str, text: str) -> None:
         speed = self.config.out_queue_speed_ms
         now_ms = self._clock() * 1000
@@ -441,6 +491,10 @@ class AntiFlood:
 # ---------------------------------------------------------------------------
 # Example IRC client
 # ---------------------------------------------------------------------------
+# `if __name__ == "__main__":` is Python's "main function" idiom. The block
+# below runs only when this file is executed directly (e.g. `python3
+# battle_station.py ...`), not when it's imported as a library by another
+# module (e.g. by the test files).
 if __name__ == "__main__":
     import socket
     import sys
