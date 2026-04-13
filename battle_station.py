@@ -6,7 +6,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from typing import Callable, Deque, Dict, List, Optional, Protocol, Tuple
 
@@ -58,6 +58,10 @@ class Config:
     chan_flood_max: int = 10        # messages from anyone within chan_flood_window before +m
     chan_flood_window: int = 5      # sliding window, seconds
     chan_moderated_time: int = 30   # seconds to keep +m set before removing
+
+    # Memory caps (prevents OOM under adversarial flood from many unique sources)
+    max_tracked_keys: int = 5000    # cap on per-(nick,chan) state dicts; LRU-evicted
+    max_tracked_ignores: int = 5000 # cap on active auto-ignore entries
 
 
 TimerFn = Callable[[float, Callable[[], None]], object]
@@ -124,9 +128,11 @@ class AntiFlood:
         self._timer = timer
         self.log = logger or log
 
-        self._timestamps: Dict[str, List[float]] = {}
-        self._repeats: Dict[str, List[Tuple[float, str]]] = {}
-        self.ignore_list: Dict[str, float] = {}
+        # OrderedDicts give us LRU semantics (move_to_end on touch, popitem(last=False) to evict).
+        # Per-key deques are bounded at max_count+1 so the flood check is O(1) on the hot path.
+        self._timestamps: "OrderedDict[str, Deque[float]]" = OrderedDict()
+        self._repeats: "OrderedDict[str, Deque[Tuple[float, int]]]" = OrderedDict()
+        self.ignore_list: "OrderedDict[str, float]" = OrderedDict()
 
         self._out_queue: Deque[Tuple[str, str, str]] = deque()
         self._out_count = 0
@@ -146,28 +152,54 @@ class AntiFlood:
 
     # -- flood checks (pure state mutations; no adapter calls) --
 
-    def _prune(self, xs: List[float], window: int) -> List[float]:
-        cutoff = self._clock() - window
-        return [t for t in xs if t > cutoff]
+    def _evict_if_over_cap(self, od: "OrderedDict") -> None:
+        cap = self.config.max_tracked_keys
+        # len check is O(1); popitem(last=False) is O(1). Runs at most once per insert.
+        while len(od) > cap:
+            od.popitem(last=False)
 
     def _check_flood(self, key: str, category: str, max_count: int, window: int) -> bool:
         idx = f"{category},{key}"
         now = self._clock()
+        cutoff = now - window
         with self._lock:
-            ts = [t for t in self._timestamps.get(idx, []) if t > now - window]
-            ts.append(now)
-            self._timestamps[idx] = ts
-            return len(ts) > max_count
+            dq = self._timestamps.get(idx)
+            if dq is None:
+                # maxlen bounds per-key memory; older entries auto-evict.
+                dq = deque(maxlen=max_count + 1)
+                self._timestamps[idx] = dq
+                self._evict_if_over_cap(self._timestamps)
+            else:
+                self._timestamps.move_to_end(idx)
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            dq.append(now)
+            return len(dq) > max_count
 
     def _check_repeat(self, nick: str, chan: str, text: str) -> bool:
         idx = f"{nick},{chan}"
         now = self._clock()
         window = self.config.repeat_time_window
+        # Store hash(text) instead of the full message — caps per-entry memory at 8 bytes
+        # vs. potentially 512 bytes per IRC line. Collisions would cause a false-positive
+        # repeat detection, which is benign (and Python's 64-bit str hash makes them rare).
+        h = hash(text)
         with self._lock:
-            entries = [(t, m) for (t, m) in self._repeats.get(idx, []) if t > now - window]
-            entries.append((now, text))
-            self._repeats[idx] = entries
-            return sum(1 for (_, m) in entries if m == text) > self.config.repeat_max_count
+            dq = self._repeats.get(idx)
+            if dq is None:
+                dq = deque(maxlen=self.config.repeat_max_count * 4 + 4)
+                self._repeats[idx] = dq
+                self._evict_if_over_cap(self._repeats)
+            else:
+                self._repeats.move_to_end(idx)
+            while dq and dq[0][0] <= now - window:
+                dq.popleft()
+            dq.append((now, h))
+            matches = 0
+            for _, mh in dq:
+                if mh == h:
+                    matches += 1
+            return matches > self.config.repeat_max_count
 
     def _is_ignored(self, uhost: str) -> bool:
         mask = make_mask(uhost)
@@ -184,6 +216,10 @@ class AntiFlood:
     def _add_ignore(self, mask: str, duration: int) -> None:
         with self._lock:
             self.ignore_list[mask] = self._clock() + duration
+            self.ignore_list.move_to_end(mask)
+            cap = self.config.max_tracked_ignores
+            while len(self.ignore_list) > cap:
+                self.ignore_list.popitem(last=False)
 
     # -- actions (adapter calls, lock not held) --
 
@@ -287,14 +323,22 @@ class AntiFlood:
         c = self.config
         idx = f"chanflood,{chan}"
         now = self._clock()
+        cutoff = now - c.chan_flood_window
         trigger = False
         with self._lock:
-            ts = [t for t in self._timestamps.get(idx, []) if t > now - c.chan_flood_window]
-            ts.append(now)
-            if len(ts) > c.chan_flood_max:
+            dq = self._timestamps.get(idx)
+            if dq is None:
+                dq = deque(maxlen=c.chan_flood_max + 1)
+                self._timestamps[idx] = dq
+                self._evict_if_over_cap(self._timestamps)
+            else:
+                self._timestamps.move_to_end(idx)
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            dq.append(now)
+            if len(dq) > c.chan_flood_max:
                 trigger = True
-                ts = []
-            self._timestamps[idx] = ts
+                dq.clear()
         if trigger and self.adapter.is_op(chan):
             self.log.info("channel flood on %s - setting +m", chan)
             self.adapter.send(f"MODE {chan} +m")
@@ -356,18 +400,19 @@ class AntiFlood:
 
     def _cleanup(self) -> None:
         now = self._clock()
+        cutoff = now - 60
         with self._lock:
             for key in list(self._timestamps):
-                pruned = [t for t in self._timestamps[key] if t > now - 60]
-                if pruned:
-                    self._timestamps[key] = pruned
-                else:
+                dq = self._timestamps[key]
+                while dq and dq[0] <= cutoff:
+                    dq.popleft()
+                if not dq:
                     del self._timestamps[key]
             for key in list(self._repeats):
-                pruned = [(t, m) for (t, m) in self._repeats[key] if t > now - 60]
-                if pruned:
-                    self._repeats[key] = pruned
-                else:
+                dq = self._repeats[key]
+                while dq and dq[0][0] <= cutoff:
+                    dq.popleft()
+                if not dq:
                     del self._repeats[key]
             for mask in list(self.ignore_list):
                 if self.ignore_list[mask] <= now:
