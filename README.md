@@ -1,29 +1,17 @@
-# IRC Anti-Flood Bot
+# battle-station
 
-A Python IRC anti-flood module, inspired by irssi 1.4.5's flood protection.
+An IRC anti-flood bot in Python, modelled on the flood protection in irssi 1.4.5. It runs on its own or as a module
+inside another IRC client.
 
-## Features
-
-- **Message flood detection** — sliding window per (nick, channel)
-- **Repeat flood detection** — identical messages over a longer window
-- **CTCP flood protection** — rate limit plus payload size cap
-- **Join/part flood detection** — per (nick, channel)
-- **Nick-change flood detection**
-- **Channel-wide flood protection** — temporary `+m` when many users flood at once
-- **Auto-ignore with timed expiry**
-- **Outbound rate limiting** — burst + queued drain, mirrors irssi's command queue
-- **Configurable enforcement** — `ignore`, `kick`, `ban`, or `kickban`
-- **Injectable clock and timer** — deterministic, fast tests
-- **Thread-safe** — lock never held across adapter callbacks
+It watches each nick on each channel for message floods, repeated lines, CTCP floods (with a cap on the payload size),
+join/part floods and nick-change floods. When many people flood at once it sets the channel `+m` for a while. The
+response is configurable: a timed ignore, kick, ban or kickban. Outgoing messages go through a queue with a burst
+allowance, like irssi's command queue.
 
 ## Installation
 
-```bash
-git clone <repo-url>
-cd battle-station
-# No runtime dependencies. Python 3.8+ required.
-python3 -m pip install -r requirements.txt
-```
+Python 3.8+ and the standard library only, so there is nothing to install. `requirements.txt` lists only optional
+development tools.
 
 ## Usage
 
@@ -148,18 +136,16 @@ docker run -it --rm battle-station \
     python3 battle_station.py --server irc.server.com --port 6667 --nick MyBot --channel '#channel'
 ```
 
-## Development
+## Design notes
 
-- Python 3.8+ (uses `typing.Protocol` and `dataclasses`)
-- No runtime dependencies — standard library only
-- `unittest` for tests
-
-### Design notes
-
-- `IRCAdapter` protocol is the only contact surface with the IRC layer — inject any client that implements `send` / `is_op` / `is_exempt`.
-- All flood state is guarded by a single `RLock`. The lock is **never** held while calling back into the adapter, which avoids deadlocks and lets the adapter re-enter safely.
-- Time handling uses `time.monotonic` by default so wall-clock jumps do not skew sliding windows. Override via the `clock=` parameter.
-- Scheduled actions (unban, unset `+m`, queue drain) go through an injectable `timer=` callable — by default `threading.Timer`, in tests a `FakeTimer` capturing callbacks.
+- The `IRCAdapter` protocol is the only contact with the IRC layer: any client that implements `send`, `is_op` and
+  `is_exempt` can be plugged in.
+- All flood state is guarded by a single `RLock`. The lock is never held while calling back into the adapter, which
+  avoids deadlocks and lets the adapter re-enter safely.
+- Time comes from `time.monotonic` by default, so wall-clock jumps do not skew the sliding windows. Override it with
+  the `clock=` parameter.
+- Scheduled actions (unban, unsetting `+m`, draining the queue) go through an injectable `timer=` callable:
+  `threading.Timer` by default, a `FakeTimer` that captures callbacks in the tests.
 
 ## License
 
