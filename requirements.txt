@@ -1,5 +1,5 @@
 # battle_station has no runtime dependencies — standard library only.
-# Requires Python 3.8+ (typing.Protocol, dataclasses).
+# Requires Python 3.10+.
 
 # Optional, for development:
 # pytest>=6.0

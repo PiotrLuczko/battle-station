@@ -10,7 +10,7 @@ allowance, like irssi's command queue.
 
 ## Installation
 
-Python 3.8+ and the standard library only, so there is nothing to install. `requirements.txt` lists only optional
+Python 3.10+ and the standard library only, so there is nothing to install. `requirements.txt` lists only optional
 development tools.
 
 ## Usage
